@@ -1,0 +1,91 @@
+# Reproduction: a helper pod pinned with spec.nodeName is denied by an
+# admission policy that forbids nodeName, so the fault is never injected.
+# Runs pod-network-latency twice: with the policy, then without it.
+name: repro helper nodeName admission
+
+on:
+  push:
+    branches: [repro/helper-nodename-admission]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OPERATOR_VERSION: 3.33.0   # newest operator manifest published
+  CHARTS_VERSION: 3.33.0     # newest chaos-charts tag
+  RUNNER_IMAGE: litmuschaos.docker.scarf.sh/litmuschaos/go-runner:3.34.0  # newest litmus-go release
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          config: .github/repro/kind.yaml
+
+      - name: Litmus operator, app and fault
+        run: |
+          set -euxo pipefail
+          kubectl version
+          kubectl apply -f "https://litmuschaos.github.io/litmus/litmus-operator-v${OPERATOR_VERSION}.yaml"
+          kubectl -n litmus rollout status deploy --timeout=300s
+          kubectl create namespace demo
+          kubectl apply -f .github/repro/app.yaml
+          kubectl -n demo rollout status deploy/nginx --timeout=300s
+          curl -sSfL "https://raw.githubusercontent.com/litmuschaos/chaos-charts/${CHARTS_VERSION}/faults/kubernetes/pod-network-latency/fault.yaml" \
+            | sed "s#litmuschaos.docker.scarf.sh/litmuschaos/go-runner:${CHARTS_VERSION}#${RUNNER_IMAGE}#g" > fault.yaml
+          grep -n "go-runner" fault.yaml
+          kubectl -n demo apply -f fault.yaml
+          # chaos-charts ships no RBAC for the fault: the service account and
+          # Role from Litmus's docs, as the CNTi Test Suite keeps them.
+          curl -sSfL "https://raw.githubusercontent.com/lfn-cnti/testsuite/main/embedded_files/litmus_rbac/pod-network-latency.yaml" \
+            | sed 's/namespace: default/namespace: demo/' > rbac.yaml
+          kubectl apply -f rbac.yaml
+          kubectl get nodes -o wide
+          kubectl -n demo get pods -o wide
+
+      - name: "Run 1: with the policy that denies nodeName"
+        run: |
+          set -euxo pipefail
+          kubectl apply -f .github/repro/policy.yaml
+          sleep 10
+          .github/repro/engine.sh with-policy | kubectl apply -f -
+          for i in $(seq 1 60); do
+            v=$(kubectl -n demo get chaosresult with-policy-pod-network-latency -o jsonpath='{.status.experimentStatus.verdict}' 2>/dev/null || true)
+            [ -n "$v" ] && [ "$v" != "Awaited" ] && break
+            sleep 10
+          done
+          echo "verdict: ${v:-none}"
+
+      - name: "Run 1: evidence"
+        if: always()
+        run: |
+          set -x
+          kubectl -n demo get chaosresult with-policy-pod-network-latency -o jsonpath='{.status.experimentStatus}{"\n"}' || true
+          kubectl -n demo get chaosresult with-policy-pod-network-latency -o yaml || true
+          kubectl -n demo get pods -o wide
+          for p in $(kubectl -n demo get pods -o name | grep -v nginx); do echo "=== $p"; kubectl -n demo logs "$p" --all-containers --tail=60 || true; done
+          kubectl -n demo get events --sort-by=.lastTimestamp | tail -30
+
+      - name: "Run 2: control, without the policy"
+        if: always()
+        run: |
+          set -euxo pipefail
+          kubectl delete -f .github/repro/policy.yaml
+          sleep 10
+          .github/repro/engine.sh without-policy | kubectl apply -f -
+          for i in $(seq 1 60); do
+            v=$(kubectl -n demo get chaosresult without-policy-pod-network-latency -o jsonpath='{.status.experimentStatus.verdict}' 2>/dev/null || true)
+            [ -n "$v" ] && [ "$v" != "Awaited" ] && break
+            sleep 10
+          done
+          echo "verdict: ${v:-none}"
+          kubectl -n demo get chaosresult without-policy-pod-network-latency -o jsonpath='{.status.experimentStatus}{"\n"}' || true
+          kubectl -n demo get pods -o wide
+          for p in $(kubectl -n demo get pods -o name | grep -- "-helper-"); do echo "=== $p"; kubectl -n demo get "$p" -o jsonpath='{.spec.nodeName}{"\n"}'; done
