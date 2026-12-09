@@ -1,0 +1,113 @@
+# Fork-only test of fix/helper-node-affinity (litmuschaos/litmus#5780):
+# unit tests, then the branch's go-runner on kind with a policy denying
+# spec.nodeName, a NoSchedule taint and a cordon on the target's node.
+name: test helper node affinity
+
+on:
+  push:
+    branches: [test/helper-node-affinity]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OPERATOR_VERSION: 3.33.0
+  CHARTS_VERSION: 3.33.0
+  IMAGE: litmuschaos/go-runner:helper-node-affinity
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l pkg/utils/common chaoslib/litmus)
+          [ -z "$out" ] || { echo "not gofmt-ed: $out"; exit 1; }
+      - name: vet and tests
+        run: |
+          go vet ./pkg/utils/common/ ./chaoslib/litmus/...
+          go test ./pkg/utils/common/ -run 'TestHelper' -v
+          go test ./pkg/utils/common/
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          config: .github/test-affinity/kind.yaml
+
+      - name: Image with this branch's binaries
+        run: |
+          set -euxo pipefail
+          CGO_ENABLED=0 go build -o out/experiments ./bin/experiment
+          CGO_ENABLED=0 go build -o out/helpers ./bin/helper
+          docker build -f .github/test-affinity/Dockerfile -t "$IMAGE" .
+          kind load docker-image "$IMAGE" --name chart-testing
+
+      - name: Litmus, app and faults
+        run: |
+          set -euxo pipefail
+          kubectl version
+          kubectl apply -f "https://litmuschaos.github.io/litmus/litmus-operator-v${OPERATOR_VERSION}.yaml"
+          kubectl -n litmus rollout status deploy --timeout=300s
+          kubectl create namespace demo
+          kubectl apply -f .github/test-affinity/app.yaml
+          kubectl -n demo rollout status deploy/nginx --timeout=300s
+          for f in pod-network-latency pod-memory-hog; do
+            curl -sSfL "https://raw.githubusercontent.com/litmuschaos/chaos-charts/${CHARTS_VERSION}/faults/kubernetes/$f/fault.yaml" \
+              | sed -e "s#litmuschaos.docker.scarf.sh/litmuschaos/go-runner:${CHARTS_VERSION}#${IMAGE}#g" \
+                    -e 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/' \
+              | kubectl -n demo apply -f -
+            curl -sSfL "https://raw.githubusercontent.com/lfn-cnti/testsuite/main/embedded_files/litmus_rbac/$f.yaml" \
+              | sed 's/namespace: default/namespace: demo/' | kubectl apply -f -
+          done
+          kubectl -n demo get chaosexperiments -o custom-columns=NAME:.metadata.name,IMAGE:.spec.definition.image
+          kubectl get nodes
+
+      - name: "1: policy denying nodeName, pod-network-latency"
+        run: |
+          kubectl apply -f .github/test-affinity/policy.yaml
+          sleep 10
+          .github/test-affinity/run-case.sh policy-latency pod-network-latency
+
+      - name: "2: policy denying nodeName, pod-memory-hog"
+        if: always()
+        run: .github/test-affinity/run-case.sh policy-memhog pod-memory-hog
+
+      - name: "3: NoSchedule taint on the target's node"
+        if: always()
+        run: |
+          kubectl delete -f .github/test-affinity/policy.yaml --ignore-not-found
+          node=$(kubectl -n demo get pod -l app=nginx -o jsonpath='{.items[0].spec.nodeName}')
+          kubectl taint node "$node" dedicated=telco:NoSchedule
+          .github/test-affinity/run-case.sh taint-latency pod-network-latency
+          kubectl taint node "$node" dedicated=telco:NoSchedule-
+
+      - name: "4: target's node cordoned"
+        if: always()
+        run: |
+          node=$(kubectl -n demo get pod -l app=nginx -o jsonpath='{.items[0].spec.nodeName}')
+          kubectl cordon "$node"
+          .github/test-affinity/run-case.sh cordon-latency pod-network-latency
+          kubectl uncordon "$node"
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n demo get pods -o wide
+          kubectl -n demo get events --sort-by=.lastTimestamp | tail -40
+          for p in $(kubectl -n demo get pods -o name | grep -v nginx); do echo "=== $p"; kubectl -n demo logs "$p" --all-containers --tail=30 || true; done
