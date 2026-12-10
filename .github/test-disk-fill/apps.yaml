@@ -1,0 +1,74 @@
+# Targets for the disk-fill cases, one Deployment each.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: withhome, namespace: demo}
+spec:
+  selector: {matchLabels: {app: withhome}}
+  template:
+    metadata: {labels: {app: withhome}}
+    spec:
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sleep", "infinity"]
+        resources: {limits: {ephemeral-storage: 100Mi}}
+---
+# An image built from scratch: no /home, no shell.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: nohome, namespace: demo}
+spec:
+  selector: {matchLabels: {app: nohome}}
+  template:
+    metadata: {labels: {app: nohome}}
+    spec:
+      containers:
+      - name: main
+        image: registry.k8s.io/pause:3.10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: nolimit, namespace: demo}
+spec:
+  selector: {matchLabels: {app: nolimit}}
+  template:
+    metadata: {labels: {app: nolimit}}
+    spec:
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sleep", "infinity"]
+---
+# /home is a 10Mi tmpfs, so a larger fill fails partway with ENOSPC.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: smallhome, namespace: demo}
+spec:
+  selector: {matchLabels: {app: smallhome}}
+  template:
+    metadata: {labels: {app: smallhome}}
+    spec:
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sleep", "infinity"]
+        volumeMounts: [{name: home, mountPath: /home}]
+      volumes:
+      - name: home
+        emptyDir: {medium: Memory, sizeLimit: 10Mi}
+---
+# Writes 30Mi into its writable layer before the fault.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: used30, namespace: demo}
+spec:
+  selector: {matchLabels: {app: used30}}
+  template:
+    metadata: {labels: {app: used30}}
+    spec:
+      containers:
+      - name: main
+        image: busybox:1.36
+        command: ["sh", "-c", "dd if=/dev/zero of=/data bs=1M count=30 && sync && touch /ready && sleep infinity"]
+        readinessProbe: {exec: {command: ["test", "-f", "/ready"]}, periodSeconds: 2}
+        resources: {limits: {ephemeral-storage: 100Mi}}
